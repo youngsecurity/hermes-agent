@@ -3946,6 +3946,60 @@ def _get_script_timeout() -> int:
     return _DEFAULT_SCRIPT_TIMEOUT
 
 
+def _get_script_symlink_allow_dirs() -> list:
+    """Resolve ``cron.script_symlink_allow_dirs`` from config (fork feature).
+
+    Returns resolved Path objects for each configured directory. Empty list
+    (the default) preserves upstream's hard fence exactly.
+    """
+    try:
+        cfg = load_config() or {}
+        cron_cfg = cfg.get("cron", {}) if isinstance(cfg, dict) else {}
+        raw_dirs = cron_cfg.get("script_symlink_allow_dirs") or []
+        if not isinstance(raw_dirs, (list, tuple)):
+            return []
+        out = []
+        for d in raw_dirs:
+            try:
+                out.append(Path(str(d)).expanduser().resolve())
+            except (ValueError, RuntimeError, OSError):
+                continue
+        return out
+    except Exception as exc:
+        logger.debug("Failed to load script_symlink_allow_dirs: %s", exc)
+        return []
+
+
+def _symlink_target_allowlisted(raw, resolved_path, scripts_dir_resolved) -> bool:
+    """True when *raw* is a symlink INSIDE scripts/ whose resolved target
+    lands under an allowlisted directory (fork feature).
+
+    Both conditions are required: the link itself must live in the scripts
+    dir (no traversal to reach it), and the target must be inside one of
+    ``cron.script_symlink_allow_dirs``. Anything else keeps upstream's
+    behavior.
+    """
+    allow_dirs = _get_script_symlink_allow_dirs()
+    if not allow_dirs:
+        return False
+    link = raw if raw.is_absolute() else scripts_dir_resolved / raw
+    try:
+        # The unresolved link location must be within scripts/ ...
+        link.parent.resolve().relative_to(scripts_dir_resolved)
+    except (ValueError, OSError):
+        return False
+    if not link.is_symlink():
+        return False
+    # ... and the fully-resolved target within an allowlisted dir.
+    for allow in allow_dirs:
+        try:
+            resolved_path.relative_to(allow)
+            return True
+        except ValueError:
+            continue
+    return False
+
+
 _DEFAULT_MEDIA_SEND_TIMEOUT = 300
 
 
@@ -4242,14 +4296,20 @@ def _run_job_script(
         path = (scripts_dir / raw).resolve()
 
     # Guard against path traversal, absolute path injection, and symlink
-    # escape — scripts MUST reside within HERMES_HOME/scripts/.
+    # escape — scripts MUST reside within HERMES_HOME/scripts/, unless the
+    # path is a symlink sitting inside scripts/ whose target resolves into
+    # a directory the user explicitly allowlisted via
+    # ``cron.script_symlink_allow_dirs`` in config.yaml (fork feature:
+    # supports the dotagents source-of-truth layout where scripts/ holds
+    # symlinks into a git repo).
     try:
         path.relative_to(scripts_dir_resolved)
     except ValueError:
-        return False, (
-            f"Blocked: script path resolves outside the scripts directory "
-            f"({scripts_dir_resolved}): {script_path!r}"
-        )
+        if not _symlink_target_allowlisted(raw, path, scripts_dir_resolved):
+            return False, (
+                f"Blocked: script path resolves outside the scripts directory "
+                f"({scripts_dir_resolved}): {script_path!r}"
+            )
 
     if not path.exists():
         return False, f"Script not found: {path}"
