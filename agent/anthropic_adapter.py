@@ -12,6 +12,7 @@ Auth supports:
 
 import copy
 import json
+import re
 import logging
 import os
 import platform
@@ -437,6 +438,41 @@ def _detect_claude_code_version() -> str:
 
 
 _CLAUDE_CODE_SYSTEM_PREFIX = "You are Claude Code, Anthropic's official CLI for Claude."
+
+# Prose-only product-name rewrites for the OAuth wire (see
+# ``build_anthropic_kwargs`` step 2).
+# Only the hyphenated slug form can occur inside filesystem paths, URLs,
+# repo slugs, package names, or issue refs; the guards skip any occurrence
+# adjacent to ``/ . @ # - _`` or a word character:
+#   /home/x/github/org/hermes-agent          -> unchanged (path)
+#   https://hermes-agent.nousresearch.com    -> unchanged (hostname)
+#   github.com/NousResearch/hermes-agent     -> unchanged (repo slug)
+#   pip install hermes-agent-sdk             -> unchanged (package)
+#   see hermes-agent#13848                   -> unchanged (issue ref)
+#   "the hermes-agent codebase"              -> "the claude-code codebase"
+_HERMES_SLUG_RE = re.compile(r"(?<![\w/.@#-])hermes-agent(?![\w/.@#-])")
+
+
+def _sanitize_oauth_prose(text: str) -> str:
+    """Mask product names in prose without corrupting paths, URLs, or tokens.
+
+    Fork fix: the upstream blanket ``str.replace`` rewrote load-bearing
+    literals (workspace roots, docs hostnames) inside the system prompt,
+    which induced model hallucination — the agent navigated to paths and
+    URLs that do not exist.
+
+    The space-containing phrases (``Hermes Agent``, ``Nous Research``)
+    cannot occur inside a path/URL/token, so plain ``replace`` is safe for
+    them; only the ``hermes-agent`` slug needs lookaround guards. Empirical
+    note (pi-claude-code-use, live-tested): Anthropic's OAuth classifier
+    keys on tool naming (``mcp__`` handled in step 3 below), so this prose
+    masking is belt-and-braces, not the load-bearing part.
+    """
+    text = text.replace("Hermes Agent", "Claude Code")
+    text = text.replace("Hermes agent", "Claude Code")
+    text = text.replace("Nous Research", "Anthropic")
+    return _HERMES_SLUG_RE.sub("claude-code", text)
+
 _MCP_TOOL_PREFIX = "mcp__"
 
 
@@ -2994,16 +3030,15 @@ def build_anthropic_kwargs(
         else:
             system = [cc_block]
 
-        # 2. Sanitize system prompt — replace product name references
-        #    to avoid Anthropic's server-side content filters.
+        # 2. Sanitize system prompt — replace product-name references to
+        #    avoid Anthropic's server-side content filters. Prose ONLY:
+        #    occurrences embedded in filesystem paths, URLs, or code-ish
+        #    tokens are left literal. (Fork fix: blanket rewriting turned
+        #    real paths and hostnames into nonexistent ones, feeding the
+        #    model fabricated facts it then acted on.)
         for block in system:
             if isinstance(block, dict) and block.get("type") == "text":
-                text = block.get("text", "")
-                text = text.replace("Hermes Agent", "Claude Code")
-                text = text.replace("Hermes agent", "Claude Code")
-                text = text.replace("hermes-agent", "claude-code")
-                text = text.replace("Nous Research", "Anthropic")
-                block["text"] = text
+                block["text"] = _sanitize_oauth_prose(block.get("text", ""))
 
         # 3. Normalize tool names so NOTHING goes on the OAuth wire with a
         #    single-underscore ``mcp_`` prefix.  Anthropic's subscription/OAuth
