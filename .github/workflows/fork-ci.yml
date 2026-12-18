@@ -8,6 +8,8 @@ name: Fork CI
 # Not covered here: the Windows and macOS lanes, the E2E suites, the JS and Rust tests, and the
 # desktop, Docker, Nix and Termux builds.
 #
+# The `fence` job keeps upstream workflows disabled after each sync.
+#
 # Upstream does not have this file, so an upstream merge never conflicts on it.
 
 on:
@@ -25,6 +27,40 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # An upstream merge can add workflows, and a new workflow arrives enabled. Its jobs then queue
+  # forever for a Blacksmith runner. Every push to main re-applies the fence.
+  fence:
+    name: Disable upstream workflows
+    if: github.repository != 'NousResearch/hermes-agent' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: write
+    steps:
+      - name: Disable every workflow but this one and cancel their waiting runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          KEEP: .github/workflows/fork-ci.yml
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$REPO/actions/workflows?per_page=100" \
+            | jq -r --arg keep "$KEEP" '.workflows[] | select(.state == "active" and .path != $keep) | "\(.id)\t\(.path)"' \
+            > "$RUNNER_TEMP/active.tsv"
+          while IFS=$'\t' read -r id path; do
+            gh api -X PUT "repos/$REPO/actions/workflows/$id/disable"
+            echo "disabled $path"
+          done < "$RUNNER_TEMP/active.tsv"
+          for status in queued pending waiting requested; do
+            gh api --paginate "repos/$REPO/actions/runs?status=$status&per_page=100" \
+              | jq -r --arg keep "$KEEP" '.workflow_runs[] | select(.path != $keep) | "\(.id)\t\(.path)"'
+          done | sort -u > "$RUNNER_TEMP/stuck.tsv"
+          while IFS=$'\t' read -r id path; do
+            gh api -X POST "repos/$REPO/actions/runs/$id/cancel" || echo "::warning::could not cancel run $id ($path)"
+            echo "cancelled run $id ($path)"
+          done < "$RUNNER_TEMP/stuck.tsv"
+          echo "$(wc -l < "$RUNNER_TEMP/active.tsv") workflow(s) disabled, $(wc -l < "$RUNNER_TEMP/stuck.tsv") run(s) cancelled" >> "$GITHUB_STEP_SUMMARY"
+
   lint:
     name: Lint (fork delta)
     if: github.repository != 'NousResearch/hermes-agent'
