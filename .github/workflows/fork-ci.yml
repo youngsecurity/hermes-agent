@@ -1,0 +1,155 @@
+name: Fork CI
+
+# Fork-owned CI for youngsecurity/hermes-agent. Upstream's workflows run on Blacksmith runners,
+# which this fork does not have, so they are disabled in the fork's Actions settings and this
+# file is the fork's only CI. It runs the same two commands as upstream's lint.yml and tests.yml
+# (`just check` and `just test-all`) on GitHub-hosted runners.
+#
+# Not covered here: the Windows and macOS lanes, the E2E suites, the JS and Rust tests, and the
+# desktop, Docker, Nix and Termux builds.
+#
+# The `fence` job keeps upstream workflows disabled after each sync.
+#
+# Upstream does not have this file, so an upstream merge never conflicts on it.
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # An upstream merge can add workflows, and a new workflow arrives enabled. Its jobs then queue
+  # forever for a Blacksmith runner. Every push to main re-applies the fence.
+  fence:
+    name: Disable upstream workflows
+    if: github.repository != 'NousResearch/hermes-agent' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: write
+    steps:
+      - name: Disable every workflow but this one and cancel their waiting runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          KEEP: .github/workflows/fork-ci.yml
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$REPO/actions/workflows?per_page=100" \
+            | jq -r --arg keep "$KEEP" '.workflows[] | select(.state == "active" and .path != $keep) | "\(.id)\t\(.path)"' \
+            > "$RUNNER_TEMP/active.tsv"
+          while IFS=$'\t' read -r id path; do
+            gh api -X PUT "repos/$REPO/actions/workflows/$id/disable"
+            echo "disabled $path"
+          done < "$RUNNER_TEMP/active.tsv"
+          for status in queued pending waiting requested; do
+            gh api --paginate "repos/$REPO/actions/runs?status=$status&per_page=100" \
+              | jq -r --arg keep "$KEEP" '.workflow_runs[] | select(.path != $keep) | "\(.id)\t\(.path)"'
+          done | sort -u > "$RUNNER_TEMP/stuck.tsv"
+          while IFS=$'\t' read -r id path; do
+            gh api -X POST "repos/$REPO/actions/runs/$id/cancel" || echo "::warning::could not cancel run $id ($path)"
+            echo "cancelled run $id ($path)"
+          done < "$RUNNER_TEMP/stuck.tsv"
+          echo "$(wc -l < "$RUNNER_TEMP/active.tsv") workflow(s) disabled, $(wc -l < "$RUNNER_TEMP/stuck.tsv") run(s) cancelled" >> "$GITHUB_STEP_SUMMARY"
+
+  lint:
+    name: Lint (fork delta)
+    if: github.repository != 'NousResearch/hermes-agent'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up locked Python
+        uses: ./.github/actions/setup-pm
+        with:
+          cache-python: true
+          prune-python-cache: true
+
+      # The ratchets (blob-size, ty, code health) compare against a base revision. Judged
+      # against the fork's own main, an upstream sync PR re-judges every upstream commit in it.
+      # Judged against the newest upstream commit this branch contains, only the fork's own
+      # changes are in scope.
+      - name: Find the upstream base
+        id: base
+        run: |
+          set -euo pipefail
+          git remote add upstream https://github.com/NousResearch/hermes-agent.git
+          git fetch --no-tags upstream main
+          echo "sha=$(git merge-base HEAD upstream/main)" >> "$GITHUB_OUTPUT"
+
+      - name: just check
+        run: just check --base "${{ steps.base.outputs.sha }}"
+
+      - name: Check the checkout is clean
+        uses: ./.github/actions/check-clean-worktree
+
+  test:
+    name: Run tests (${{ matrix.slice }}/12)
+    if: github.repository != 'NousResearch/hermes-agent'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        slice: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install ripgrep (prebuilt binary)
+        run: |
+          set -euo pipefail
+          RG_VERSION=15.1.0
+          RG_SHA256=1c9297be4a084eea7ecaedf93eb03d058d6faae29bbc57ecdaf5063921491599
+          RG_TARBALL=ripgrep-${RG_VERSION}-x86_64-unknown-linux-musl.tar.gz
+          curl -sSfL --retry 3 --retry-all-errors --retry-delay 5 -o "$RG_TARBALL" \
+            "https://github.com/BurntSushi/ripgrep/releases/download/${RG_VERSION}/${RG_TARBALL}"
+          echo "${RG_SHA256}  ${RG_TARBALL}" | sha256sum -c -
+          tar -xzf "$RG_TARBALL"
+          sudo mv "ripgrep-${RG_VERSION}-x86_64-unknown-linux-musl/rg" /usr/local/bin/rg
+          rm -rf "$RG_TARBALL" "ripgrep-${RG_VERSION}-x86_64-unknown-linux-musl"
+          rg --version
+
+      # Same inputs as upstream's tests.yml, so the test environment matches.
+      - name: Set up locked Python and test dependencies
+        uses: ./.github/actions/setup-pm
+        with:
+          packages: pnpm
+          extras: '["all", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "vercel", "parallel-web", "keychain"]'
+          test-environment: 'true'
+          prune-python-cache: true
+
+      - name: Run tests
+        run: just test-all
+        env:
+          HERMES_TEST_SLICE: ${{ matrix.slice }}/12
+          HERMES_TEST_FORKSERVER: "1"
+          HERMES_TEST_POOLED: "1"
+          # GitHub-hosted runners for public repositories have 4 vCPUs, slower than upstream's
+          # Blacksmith cores. One worker per vCPU: with 6, a gateway start deadline and a 1 s
+          # performance assertion were missed under load.
+          HERMES_TEST_WORKERS: 4
+          # A pooled batch shares one timeout. At the default 30 files per batch, a batch of slow
+          # gateway files exceeded 600 s here and all 30 were killed and reported as crashed.
+          HERMES_TEST_BATCH_SIZE: 10
+          HERMES_TEST_FILE_TIMEOUT: 1200
+          # Ensure tests don't accidentally call real APIs
+          OPENROUTER_API_KEY: ""
+          OPENAI_API_KEY: ""
+          NOUS_API_KEY: ""
+
+      - name: Check the checkout is clean
+        uses: ./.github/actions/check-clean-worktree

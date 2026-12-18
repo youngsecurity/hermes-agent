@@ -341,8 +341,8 @@ def _get_script_symlink_allow_dirs() -> list[Path]:
         cfg = _sched.load_config() or {}
         cron_cfg = cfg.get("cron", {}) if isinstance(cfg, dict) else {}
         raw_dirs = cron_cfg.get("script_symlink_allow_dirs") or []
-    except Exception as exc:
-        logger.debug("Failed to load script_symlink_allow_dirs: %s", exc)
+    except Exception:
+        logger.debug("Failed to load script_symlink_allow_dirs", exc_info=True)
         return []
     if not isinstance(raw_dirs, (list, tuple)):
         return []
