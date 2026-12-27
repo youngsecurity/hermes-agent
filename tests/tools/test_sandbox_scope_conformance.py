@@ -9,6 +9,9 @@ by the existing terminal/file/process suites, which run with no hosted scope bou
 from __future__ import annotations
 
 import json
+import shutil
+import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -364,7 +367,17 @@ def test_media_is_never_read_on_host_with_a_host_backend_configured(provider, mo
     assert not touched, f"media resolution touched the host: {touched}"
 
 
-def test_local_scopes_build_byte_identical_environments(monkeypatch):
+@pytest.fixture
+def repo_cache_home():
+    """A profile home under the checkout's gitignored ``.cache/``, removed after the test."""
+    parent = Path(__file__).resolve().parents[2] / ".cache" / "scratch"
+    parent.mkdir(parents=True, exist_ok=True)
+    home = Path(tempfile.mkdtemp(prefix="test-local-scope-", dir=parent))
+    yield home
+    shutil.rmtree(home, ignore_errors=True)
+
+
+def test_local_scopes_build_byte_identical_environments(monkeypatch, repo_cache_home):
     """Unscoped and with the local scope bound, the subprocess environment map and the built-in
     backends' constructor arguments are byte-identical to the same calls with the hosted-scope
     machinery switched off entirely, and the environment is the backend's own object (no guard)."""
@@ -392,7 +405,8 @@ def test_local_scopes_build_byte_identical_environments(monkeypatch):
         return repr((maps, built)).encode()
 
     real_hosted_scope = sandbox_scope.hosted_scope
-    for scope in (None, Scope("local", "default", Principal("local"))):
+    # A local scope's agent is its profile home path; a relative one is created under the cwd.
+    for scope in (None, Scope("local", str(repo_cache_home), Principal("local"))):
         with bind_state(scope) if scope else nullcontext():
             with_machinery = build()
             monkeypatch.setattr(sandbox_scope, "hosted_scope", lambda: None)
