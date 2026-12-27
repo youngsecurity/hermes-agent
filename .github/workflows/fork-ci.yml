@@ -79,7 +79,10 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # History for merge-base and diffs, without every old file version (2.4 GB of
+          # pack): git fetches a past version only when something reads it.
           fetch-depth: 0
+          filter: blob:none
 
       - name: Set up locked Python
         uses: ./.github/actions/setup-pm
@@ -96,7 +99,7 @@ jobs:
         run: |
           set -euo pipefail
           git remote add upstream https://github.com/NousResearch/hermes-agent.git
-          git fetch --no-tags upstream main
+          git fetch --no-tags --filter=blob:none upstream main
           echo "sha=$(git merge-base HEAD upstream/main)" >> "$GITHUB_OUTPUT"
 
       - name: just check
@@ -118,7 +121,10 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # History for merge-base and diffs, without every old file version (2.4 GB of
+          # pack): git fetches a past version only when something reads it.
           fetch-depth: 0
+          filter: blob:none
 
       - name: Choose tests
         id: plan
@@ -133,7 +139,7 @@ jobs:
           case "$EVENT" in
             pull_request)
               git remote add upstream https://github.com/NousResearch/hermes-agent.git
-              git fetch --no-tags upstream main
+              git fetch --no-tags --filter=blob:none upstream main
               python3 scripts/fork/select_tests.py --base "$BASE" --upstream upstream/main \
                 --github-output "$GITHUB_OUTPUT" --files-out "$SELECTION" ;;
             push)
