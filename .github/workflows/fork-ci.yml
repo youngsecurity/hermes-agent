@@ -167,8 +167,8 @@ jobs:
 
   test:
     # No expressions here: a skipped job (every push to main) shows its name unevaluated. GitHub
-    # appends the matrix value itself ("Run tests (1)"); the step below names the mode.
-    name: Run tests
+    # appends the slice itself ("Python tests (Linux) (1)"); the step below names the mode.
+    name: Python tests (Linux)
     needs: plan
     if: needs.plan.outputs.mode == 'full' || needs.plan.outputs.mode == 'targeted'
     runs-on: ubuntu-24.04
