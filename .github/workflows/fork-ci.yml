@@ -166,7 +166,9 @@ jobs:
           retention-days: 7
 
   test:
-    name: Run tests (${{ matrix.slice }}/${{ needs.plan.outputs.count }}, ${{ needs.plan.outputs.mode }})
+    # No expressions here: a skipped job (every push to main) shows its name unevaluated. GitHub
+    # appends the matrix value itself ("Run tests (1)"); the step below names the mode.
+    name: Run tests
     needs: plan
     if: needs.plan.outputs.mode == 'full' || needs.plan.outputs.mode == 'targeted'
     runs-on: ubuntu-24.04
@@ -209,7 +211,7 @@ jobs:
           test-environment: 'true'
           prune-python-cache: true
 
-      - name: Run tests
+      - name: Run tests (slice ${{ matrix.slice }} of ${{ needs.plan.outputs.count }}, ${{ needs.plan.outputs.mode }})
         run: |
           if [ "$MODE" = targeted ]; then
             scripts/run_tests.sh --files-from "$RUNNER_TEMP/selection/selected-tests.txt"
