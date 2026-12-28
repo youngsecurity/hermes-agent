@@ -379,7 +379,16 @@ Registered on the `hermes-discord` platform toolset (gateway only). Uses the sam
 
 | Tool | Description | Requires environment |
 |------|-------------|----------------------|
-| `discord` | Read and participate in a Discord server. Actions include `search_members`, `fetch_messages`, `send_message`, `react`, `fetch_channel`, `list_channels`, and more. | `DISCORD_BOT_TOKEN` |
+| `discord` | Read and participate in a Discord server: `search_members`, `fetch_messages`, `create_thread`, `list_threads`, and `list_archived_threads`. | `DISCORD_BOT_TOKEN` |
+
+### Thread discovery
+
+- `list_threads(guild_id, channel_id?)` returns all **active (unarchived)** threads visible to the bot in a guild, optionally filtered by parent channel. The active endpoint is not paginated; `limit` does not truncate it.
+- `list_archived_threads(channel_id, archived_scope?, limit?, before?)` returns one archived-thread page. `archived_scope` defaults to `public`; `private` requires `MANAGE_THREADS`, while `joined_private` only lists private threads the bot has joined. Archived listing requires `READ_MESSAGE_HISTORY` and channel visibility.
+- Results include IDs, names, parent channel, thread type, `archived` and `locked` state, archive timestamp, counts, and a Discord URL when the guild ID is available. An optional `guild_id` supplies the URL's guild component when Discord omits it.
+- Archived pages return `count` (this page only), `has_more`, and `next_before`. While `has_more` is true, repeat the same action and scope with `before=next_before`. The cursor is an ISO8601 archive timestamp for `public`/`private`, but a thread snowflake for `joined_private`; do not interchange them.
+
+"Active" does not mean "unlocked": these are separate Discord state fields. For an open-and-unlocked list, select active threads whose `locked` value is false. Listings are limited to what the bot can see; a permission error is returned as an error, not an empty list.
 
 ## `discord_admin` toolset
 
