@@ -16,6 +16,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -363,6 +364,83 @@ def _fetch_messages(
     return _listing("messages", [_message_summary(msg) for msg in messages])
 
 
+def _thread_summary(thread: dict[str, Any], guild_id: str = "") -> dict[str, Any]:
+    metadata = thread.get("thread_metadata", {})
+    guild_id = thread.get("guild_id") or guild_id
+    return {
+        "id": thread["id"], "name": thread.get("name", ""), "guild_id": guild_id or None,
+        "parent_id": thread.get("parent_id"), "type": _channel_type_name(thread["type"]),
+        "owner_id": thread.get("owner_id"), "message_count": thread.get("message_count"),
+        "member_count": thread.get("member_count"), "last_message_id": thread.get("last_message_id"),
+        "archived": metadata.get("archived"), "locked": metadata.get("locked"),
+        "archive_timestamp": metadata.get("archive_timestamp"),
+        "auto_archive_duration": metadata.get("auto_archive_duration"),
+        "url": f"https://discord.com/channels/{guild_id}/{thread['id']}" if guild_id else None}
+
+
+def _validate_optional_snowflake(value: Any, param_name: str) -> None:
+    """``""`` means not given. Any other non-ID is refused, falsy ones included: a ``0`` or ``None``
+    filter must not silently widen the listing to every channel."""
+    if value == "" and isinstance(value, str):
+        return
+    if not isinstance(value, str):
+        raise ValueError(f"Invalid Discord {param_name}: {value!r} (expected a string of digits)")
+    _validate_snowflake(value, param_name)
+
+
+def _list_threads(token: str, guild_id: str, channel_id: str = "", **_kwargs: Any) -> str:
+    """Every active thread the bot can see, optionally in one parent channel. Discord does not
+    paginate this endpoint."""
+    _validate_snowflake(guild_id, "guild_id")
+    _validate_optional_snowflake(channel_id, "channel_id")
+    data = _discord_request("GET", f"/guilds/{guild_id}/threads/active", token)
+    threads = [
+        _thread_summary(thread, guild_id) for thread in data["threads"]
+        if not channel_id or thread.get("parent_id") == channel_id]
+    return json.dumps({"threads": threads, "count": len(threads), "has_more": False})
+
+
+_ARCHIVED_THREAD_PATHS = {
+    "public": "/channels/{channel_id}/threads/archived/public",
+    "private": "/channels/{channel_id}/threads/archived/private",
+    "joined_private": "/channels/{channel_id}/users/@me/threads/archived/private"}
+
+
+def _validate_archive_timestamp(value: Any) -> None:
+    try:
+        aware = datetime.fromisoformat(value).tzinfo is not None
+    except (AttributeError, TypeError, ValueError):
+        aware = False
+    if not aware:
+        raise ValueError("before must be an ISO8601 archive timestamp with timezone for public/private.")
+
+
+def _list_archived_threads(
+    token: str, channel_id: str, limit: int = 50, before: str = "",
+    archived_scope: str = "public", guild_id: str = "", **_kwargs: Any) -> str:
+    """One archived-thread page. The cursor differs per scope: Discord orders ``joined_private`` by
+    thread ID and the other two by archive time."""
+    _validate_snowflake(channel_id, "channel_id")
+    _validate_optional_snowflake(guild_id, "guild_id")
+    if archived_scope not in _ARCHIVED_THREAD_PATHS:
+        raise ValueError(f"archived_scope must be one of: {', '.join(_ARCHIVED_THREAD_PATHS)}.")
+    by_id = archived_scope == "joined_private"
+    params = {"limit": str(max(1, int(_limit_param(limit, 50))))}
+    if before:
+        if by_id:
+            _validate_snowflake(before, "before")
+        else:
+            _validate_archive_timestamp(before)
+        params["before"] = before
+    path = _ARCHIVED_THREAD_PATHS[archived_scope].format(channel_id=channel_id)
+    data = _discord_request("GET", path, token, params=params)
+    threads = [_thread_summary(thread, guild_id) for thread in data["threads"]]
+    has_more = data["has_more"]
+    next_before = threads[-1]["id" if by_id else "archive_timestamp"] if has_more and threads else None
+    return json.dumps({
+        "threads": threads, "count": len(threads), "has_more": has_more, "next_before": next_before})
+
+
 def _list_pins(token: str, channel_id: str, **_kwargs: Any) -> str:
     """Pinned messages (content truncated for overview)."""
     _validate_snowflake(channel_id, "channel_id")
@@ -426,6 +504,10 @@ _ACTION_MANIFEST = [
     ("member_info", _member_info, "(guild_id, user_id)", "lookup a specific member"),
     ("search_members", _search_members, "(guild_id, query)", "find members by name prefix"),
     ("fetch_messages", _fetch_messages, "(channel_id)", "recent messages; optional before/after snowflakes"),
+    ("list_threads", _list_threads, "(guild_id)",
+     "all bot-visible active (unarchived) threads; optional parent channel_id filter; no pagination"),
+    ("list_archived_threads", _list_archived_threads, "(channel_id)",
+     "one archived-thread page; optional archived_scope (default public); repeat with next_before while has_more"),
     ("list_pins", _list_pins, "(channel_id)", "pinned messages in a channel"),
     ("pin_message", _pin_message, "(channel_id, message_id)", "pin a message"),
     ("unpin_message", _unpin_message, "(channel_id, message_id)", "unpin a message"),
@@ -439,9 +521,10 @@ _REQUIRED_PARAMS: dict[str, list[str]] = {
     name: [p.strip() for p in sig.strip("()").split(",") if p.strip()]
     for name, _fn, sig, _desc in _ACTION_MANIFEST}
 
-# Two tools share one action table: ``discord`` (core, the participation trio every bot
+# Two tools share one action table: ``discord`` (core, the participation actions every bot
 # user wants) and ``discord_admin`` (everything else).
-_CORE_ACTION_NAMES = frozenset({"fetch_messages", "search_members", "create_thread"})
+_CORE_ACTION_NAMES = frozenset({
+    "fetch_messages", "search_members", "create_thread", "list_threads", "list_archived_threads"})
 _CORE_ACTIONS = {k: v for k, v in _ACTIONS.items() if k in _CORE_ACTION_NAMES}
 _ADMIN_ACTIONS = {k: v for k, v in _ACTIONS.items() if k not in _CORE_ACTION_NAMES}
 
@@ -510,14 +593,29 @@ _SCHEMA_PROPERTIES: dict[str, Any] = {
         "type": "integer",
         "minimum": 1,
         "maximum": 100,
-        "description": "Max results (default 50). Applies to fetch_messages, search_members.",
+        "description": (
+            "Max results (default 50). Applies to fetch_messages, search_members, list_archived_threads. "
+            "list_threads returns all active threads."),
     },
-    "before": {"type": "string", "description": "Snowflake ID for reverse pagination (fetch_messages)."},
+    "before": {
+        "type": "string",
+        "description": (
+            "Reverse pagination: message snowflake for fetch_messages; copy next_before for "
+            "list_archived_threads (ISO8601 archive timestamp for public/private, thread snowflake "
+            "for joined_private)."),
+    },
     "after": {"type": "string", "description": "Snowflake ID for forward pagination (fetch_messages)."},
     "auto_archive_duration": {
         "type": "integer",
         "enum": [60, 1440, 4320, 10080],
         "description": "Thread archive duration in minutes (create_thread, default 1440).",
+    },
+    "archived_scope": {
+        "type": "string",
+        "enum": list(_ARCHIVED_THREAD_PATHS),
+        "description": (
+            "list_archived_threads scope (default public). private requires MANAGE_THREADS; joined_private "
+            "lists only private threads the bot joined. All require READ_MESSAGE_HISTORY."),
     },
 }
 
@@ -580,6 +678,12 @@ _ACTION_403_HINT = {
     "unpin_message": f"{_NO_MANAGE_MESSAGES}.",
     "delete_message": f"{_NO_MANAGE_MESSAGES}, or cannot view the channel/message.",
     "create_thread": "Bot lacks CREATE_PUBLIC_THREADS in this channel, or cannot view it.",
+    "list_threads": (
+        "Bot cannot access this guild or view its threads (VIEW_CHANNEL). Only threads visible to the bot are "
+        "returned; private threads may require membership or MANAGE_THREADS."),
+    "list_archived_threads": (
+        "Bot needs VIEW_CHANNEL and READ_MESSAGE_HISTORY in the parent channel. archived_scope=private also "
+        "requires MANAGE_THREADS; joined_private only returns joined private threads."),
     "add_role": (
         f"{_ROLE_HIERARCHY} Roles can only be assigned below the bot's own position in the role hierarchy."),
     "remove_role": _ROLE_HIERARCHY,
@@ -607,7 +711,8 @@ def check_discord_tool_requirements() -> bool:
 # ── handlers ─────────────────────────────────────────────────────────────────
 _HANDLER_DEFAULTS = {
     "guild_id": "", "channel_id": "", "user_id": "", "role_id": "", "message_id": "", "query": "",
-    "name": "", "limit": 50, "before": "", "after": "", "auto_archive_duration": 1440}
+    "name": "", "limit": 50, "before": "", "after": "", "auto_archive_duration": 1440,
+    "archived_scope": "public"}
 
 
 def _run_discord_action(action: str, valid_actions: dict[str, Any], tool_label: str, **params: Any) -> str:
@@ -642,7 +747,7 @@ def _run_discord_action(action: str, valid_actions: dict[str, Any], tool_label: 
         return tool_error(f"Unexpected error: {e}")
 
 
-# ``discord`` = core participation trio; ``discord_admin`` = server management.
+# ``discord`` = core participation actions; ``discord_admin`` = server management.
 discord_core = functools.partial(_run_discord_action, valid_actions=_CORE_ACTIONS, tool_label="discord")
 discord_admin_handler = functools.partial(
     _run_discord_action, valid_actions=_ADMIN_ACTIONS, tool_label="discord_admin")
