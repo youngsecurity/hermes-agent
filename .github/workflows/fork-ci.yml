@@ -8,7 +8,8 @@ name: Fork CI
 # Not covered here: the Windows and macOS lanes, the E2E suites, the JS and Rust tests, and the
 # desktop, Docker, Nix and Termux builds.
 #
-# The `fence` job keeps upstream workflows disabled after each sync.
+# The `fence` job keeps upstream workflows disabled after each sync, and `release-tags` copies the
+# upstream release tags the sync brought in.
 #
 # Which tests run (`plan`, scripts/fork/select_tests.py):
 #   pull request      only the test files that reference the changed files; the full suite when
@@ -70,6 +71,38 @@ jobs:
           done < "$RUNNER_TEMP/stuck.tsv"
           echo "$(wc -l < "$RUNNER_TEMP/active.tsv") workflow(s) disabled, $(wc -l < "$RUNNER_TEMP/stuck.tsv") run(s) cancelled" >> "$GITHUB_STEP_SUMMARY"
 
+  # A merge brings upstream's commits but not its tags. `hermes update` reads the version from the
+  # tags on its origin, which is this fork. Without them an up-to-date install calls itself by its
+  # last known release, and plugins that need a newer Hermes refuse to install.
+  release-tags:
+    name: Copy upstream release tags
+    if: github.repository != 'NousResearch/hermes-agent' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Push release tags contained in main that the fork lacks
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --filter=blob:none https://github.com/NousResearch/hermes-agent.git \
+            'refs/tags/v*:refs/tags/v*'
+          # Releases only (v1.1.2, v2026.9.24), not v-prefixed pre-releases.
+          git tag --merged HEAD --list 'v[0-9]*' | grep -E '^v[0-9]+(\.[0-9]+)+$' | sort > "$RUNNER_TEMP/wanted"
+          git ls-remote --tags --refs origin | sed 's|.*refs/tags/||' | sort > "$RUNNER_TEMP/present"
+          comm -23 "$RUNNER_TEMP/wanted" "$RUNNER_TEMP/present" > "$RUNNER_TEMP/missing"
+          if [ -s "$RUNNER_TEMP/missing" ]; then
+            sed 's|.*|refs/tags/&|' "$RUNNER_TEMP/missing" | xargs git push origin
+          fi
+          echo "$(wc -l < "$RUNNER_TEMP/missing") release tag(s) added: $(paste -sd' ' "$RUNNER_TEMP/missing")" >> "$GITHUB_STEP_SUMMARY"
+
   lint:
     name: Lint (fork delta)
     if: github.repository != 'NousResearch/hermes-agent'
@@ -100,7 +133,17 @@ jobs:
           set -euo pipefail
           git remote add upstream https://github.com/NousResearch/hermes-agent.git
           git fetch --no-tags --filter=blob:none upstream main
-          echo "sha=$(git merge-base HEAD upstream/main)" >> "$GITHUB_OUTPUT"
+          base=$(git merge-base HEAD upstream/main)
+          echo "sha=$base" >> "$GITHUB_OUTPUT"
+          # The checkout has no old file contents, and the checks read the base version of each
+          # changed file with a 60 s limit per file. One slow answer from GitHub failed the job.
+          # This diff downloads them all in one request, and retries.
+          for attempt in 1 2 3; do
+            timeout 120 git diff --no-ext-diff "$base" HEAD > /dev/null && exit 0
+            echo "::warning::fetching the base file versions failed (attempt $attempt of 3)"
+            sleep 10
+          done
+          exit 1
 
       - name: just check
         run: just check --base "${{ steps.base.outputs.sha }}"
