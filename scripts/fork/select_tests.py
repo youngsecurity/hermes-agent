@@ -153,11 +153,9 @@ def _git(*args: str) -> str:
 
 
 def changed_paths(base: str, head: str) -> list[str]:
-    """Paths a PR adds, modifies, deletes or renames (both sides of a rename)."""
-    paths = []
-    for line in _git("diff", "--name-status", "-M", f"{base}...{head}").splitlines():
-        paths.extend(line.split("\t")[1:])
-    return paths
+    """Paths a PR adds, modifies, deletes or renames. ``--no-renames`` lists a rename as both of its
+    paths, and needs no file contents, which CI's blobless checkout would have to download."""
+    return _git("diff", "--name-only", "--no-renames", f"{base}...{head}").splitlines()
 
 
 def upstream_moved(base: str, head: str, upstream: str | None) -> bool:

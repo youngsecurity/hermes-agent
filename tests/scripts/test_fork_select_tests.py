@@ -98,3 +98,22 @@ def test_cli_reads_the_pull_request_diff_and_writes_the_actions_outputs(tmp_path
     values = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
     assert (values["mode"], values["count"], json.loads(values["slices"])) == ("targeted", "1", [1])
     assert files.read_text(encoding="utf-8") == "tests/cron/test_script.py\n"
+
+
+def test_a_rename_counts_as_a_change_to_both_of_its_paths(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args):
+        subprocess.run(["git", "-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t",
+                        *args], cwd=repo, check=True, capture_output=True)
+
+    git("init", "-q", "-b", "main")
+    (repo / "old_name.py").write_text("A = 1\n" * 20, encoding="utf-8")
+    git("add", "-A")
+    git("commit", "-q", "-m", "base")
+    git("mv", "old_name.py", "new_name.py")
+    git("commit", "-q", "-m", "rename")
+    monkeypatch.setattr(sel, "REPO", repo)
+
+    assert sorted(sel.changed_paths("HEAD~1", "HEAD")) == ["new_name.py", "old_name.py"]
